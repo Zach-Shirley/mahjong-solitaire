@@ -138,20 +138,132 @@ export function deal(layout: Layout, rng: Rng = Math.random): Deal {
 
 /**
  * Rearranges the faces still on the board so that it can be cleared again.
- * Returns false (and changes nothing) when the remaining shape cannot be cleared at all,
- * for example two tiles stacked directly on each other.
+ * Returns the couples (indexes into `tiles`) in an order that clears it, or null (changing
+ * nothing) when the remaining shape cannot be cleared at all, for example two tiles stacked
+ * directly on each other.
  */
-export function reshuffle(tiles: Tile[], rng: Rng = Math.random): boolean {
+export function reshuffle(tiles: Tile[], rng: Rng = Math.random): [number, number][] | null {
   const here = remaining(tiles);
   const order = peel(here, rng);
-  if (!order) return false;
+  if (!order) return null;
   const count = new Map<number, number>();
   for (const t of here) count.set(t.face, (count.get(t.face) ?? 0) + 1);
   const faces: number[] = [];
   for (const [face, n] of count) for (let i = 0; i < n / 2; i++) faces.push(face);
   shuffle(faces, rng);
   order.forEach(([a, b], i) => { here[a].face = faces[i]; here[b].face = faces[i]; });
-  return true;
+  return order.map(([a, b]) => [tiles.indexOf(here[a]), tiles.indexOf(here[b])]);
+}
+
+/**
+ * The next couple of a known solution, if that solution still applies. It applies as long as
+ * every couple in it has been removed whole or not at all: taking tiles away never blocks
+ * another, so the couples left can still be removed in the same order.
+ */
+export function nextInSolution(tiles: Tile[], solution: [number, number][]): [number, number] | null {
+  let next: [number, number] | null = null;
+  let covered = 0;
+  for (const [a, b] of solution) {
+    const s = tiles[a], t = tiles[b];
+    if (s.gone !== t.gone) return null;
+    if (s.gone) continue;
+    if (s.face !== t.face) return null;
+    covered += 2;
+    next ??= [a, b];
+  }
+  return covered === remaining(tiles).length ? next : null;
+}
+
+export type Search =
+  | { result: 'solved'; moves: [number, number][] }
+  /** Searched everything: the board cannot be cleared from here. */
+  | { result: 'dead' }
+  /** Ran out of effort before finding out. */
+  | { result: 'unknown' };
+
+/** Looks for a way to clear the board from this position. */
+export function findSolution(tiles: Tile[], budget = 30000, rng: Rng = mulberry32(1)): Search {
+  const all = tiles.map((t, i) => ({ t, i })).filter(x => !x.t.gone).map(x => x.i);
+  const near = (i: number, test: (o: Tile, t: Tile) => boolean) =>
+    all.filter(j => j !== i && test(tiles[j], tiles[i]));
+  const above: number[][] = [], left: number[][] = [], right: number[][] = [];
+  for (const i of all) {
+    above[i] = near(i, (o, t) => o.z > t.z && overlap(o, t));
+    left[i] = near(i, (o, t) => o.z === t.z && o.x === t.x - 2 && Math.abs(o.y - t.y) < 2);
+    right[i] = near(i, (o, t) => o.z === t.z && o.x === t.x + 2 && Math.abs(o.y - t.y) < 2);
+  }
+  const here: boolean[] = tiles.map(t => !t.gone);
+  const clear = (list: number[]) => { for (const j of list) if (here[j]) return false; return true; };
+  const isOpen = (i: number) => clear(above[i]) && (clear(left[i]) || clear(right[i]));
+
+  // Two last tiles of a kind with one lying on the other can never be removed together.
+  const stuckForGood = () => {
+    const kinds = new Map<number, number[]>();
+    for (const i of all) if (here[i]) kinds.set(tiles[i].face, [...(kinds.get(tiles[i].face) ?? []), i]);
+    return [...kinds.values()].some(k => k.length === 2 && (above[k[0]].includes(k[1]) || above[k[1]].includes(k[0])));
+  };
+  if (stuckForGood()) return { result: 'dead' };
+
+  const failed = new Set<string>();
+  const moves: [number, number][] = [];
+  let nodes = 0, left_ = all.length, cut = false, limit = 0;
+
+  const take = (a: number, b: number) => { here[a] = here[b] = false; left_ -= 2; moves.push([a, b]); };
+  const back = () => { const [a, b] = moves.pop()!; here[a] = here[b] = true; left_ += 2; };
+
+  const go = (): boolean => {
+    if (!left_) return true;
+    if (++nodes > limit) { cut = true; return false; }
+    const key = all.map(i => (here[i] ? '1' : '0')).join('');
+    if (failed.has(key)) return false;
+    const total = new Map<number, number>();
+    const open = new Map<number, number[]>();
+    for (const i of all) {
+      if (!here[i]) continue;
+      const f = tiles[i].face;
+      total.set(f, (total.get(f) ?? 0) + 1);
+      if (isOpen(i)) open.set(f, [...(open.get(f) ?? []), i]);
+    }
+    // When every tile left of a kind is free, taking them can only help, so just do it.
+    for (const [f, list] of open) {
+      if (list.length >= 2 && list.length === total.get(f)) {
+        take(list[0], list[1]);
+        if (go()) return true;
+        back();
+        if (!cut) failed.add(key);
+        return false;
+      }
+    }
+    const options: { a: number; b: number; s: number }[] = [];
+    for (const list of open.values()) {
+      for (let x = 0; x < list.length; x++) {
+        for (let y = x + 1; y < list.length; y++) {
+          const a = list[x], b = list[y];
+          // Prefer high tiles and tiles in long rows, with some luck so retries differ.
+          const weight = (i: number) => tiles[i].z * 4 + (left[i].some(j => here[j]) || right[i].some(j => here[j]) ? 2 : 0);
+          options.push({ a, b, s: weight(a) + weight(b) + rng() * 5 });
+        }
+      }
+    }
+    options.sort((p, q) => q.s - p.s);
+    for (const o of options) {
+      take(o.a, o.b);
+      if (go()) return true;
+      back();
+      if (nodes > limit) return false;
+    }
+    if (!cut) failed.add(key);
+    return false;
+  };
+
+  // Several shorter tries in different orders find a route far more often than one long one.
+  for (let attempt = 0; attempt < 6; attempt++) {
+    limit = nodes + budget / 6;
+    cut = false;
+    if (go()) return { result: 'solved', moves: moves.slice() };
+    if (!cut) return { result: 'dead' };
+  }
+  return { result: 'unknown' };
 }
 
 /** A good pair to suggest: all four copies free if possible, otherwise the one that opens the most tiles. */

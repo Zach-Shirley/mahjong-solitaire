@@ -115,6 +115,40 @@ for (const [name, opts, layouts] of sizes) {
     await press('#change-btn');
   }
 
+  const toMenu = async () => {
+    if (!(await p.isHidden('#menu'))) return;
+    const d = await saved();
+    if (d.done) { await p.waitForSelector('#won:not([hidden])'); await press('#change-btn'); }
+    else if (await p.isVisible('#stuck')) await press('#stuck-new');
+    else await press('#menu-btn');
+  };
+
+  // Hints alone should clear a board, from the start and after some moves of our own.
+  for (const own of [0, 8]) {
+    await toMenu();
+    await press('.layout[data-layout="summit"]');
+    for (let n = 0; n < own; n++) {
+      const moves = movesIn((await saved()).tiles);
+      if (!moves.length) break;
+      const [a, c] = moves[Math.floor(Math.random() * moves.length)];
+      await tapTile(a.i); await tapTile(c.i);
+    }
+    let turns = 0, said = '';
+    while (turns++ < 90 && !(await saved()).done && await p.isHidden('#stuck')) {
+      await press('#hint-btn');
+      said = await p.textContent('#tip');
+      const lit = await p.$$eval('.tile.hint', e => e.map(x => Number(x.dataset.i)));
+      if (lit.length !== 2) break;
+      await tapTile(lit[0]); await tapTile(lit[1]);
+    }
+    const g = await saved();
+    const left = g.tiles.filter(t => !t.gone).length;
+    if (own === 0) check(g.done && g.shuffles === 0, `${name}: following hints from the deal clears Summit (${left} left)`);
+    else check(g.done || said.includes('cannot be cleared') || !movesIn(g.tiles).length, `${name}: after ${own} random pairs, hints ${g.done ? 'clear the board' : `stop with ${left} left: "${said}"`}`);
+    await p.waitForTimeout(700);
+  }
+  await toMenu();
+
   // A position no shuffle can save: two tiles stacked on each other.
   await press('.layout[data-layout="lantern"]');
   await p.evaluate(() => {

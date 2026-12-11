@@ -8,6 +8,9 @@ interface Game {
   tiles: E.Tile[];
   /** The faces as first dealt, for restarting. */
   start: number[];
+  /** A known way to clear the board, as couples of tile indexes. */
+  solution?: [number, number][];
+  startSolution?: [number, number][];
   history: [number, number][];
   elapsed: number;
   hints: number;
@@ -70,10 +73,10 @@ function size() {
   const W = stage.clientWidth, H = stage.clientHeight;
   const DEPTH = 0.12, RATIO = 1.3;
   const extra = (maxZ + 1) * DEPTH;
-  // Tiles may be a little squarer than 1.3 when height is short, so they stay wide enough to tap.
   let w = Math.min(W / (cols + extra), 76);
-  let h = Math.min(w * RATIO, H / (rows + extra / RATIO));
-  if (h < w) w = h;
+  const h = Math.min(w * RATIO, H / (rows + extra / RATIO));
+  // When height is short, narrow the tile to keep it upright, but not below a comfortable tap size.
+  if (h < w * 1.25) w = Math.max(h / 1.25, Math.min(36, h));
   const d = w * DEPTH;
   board.style.width = `${w * cols + d * (maxZ + 1)}px`;
   board.style.height = `${h * rows + d * (maxZ + 1)}px`;
@@ -180,12 +183,33 @@ function undo() {
 function showHint() {
   const g = game;
   if (!g || g.done || paused) return;
-  const pair = E.hint(g.tiles);
-  if (!pair) { after(); return; }
+  if (!E.pairs(g.tiles).length) { after(); return; }
   g.hints++;
-  hinted = pair.map(t => g.tiles.indexOf(t));
   selected = -1;
-  say(`These two ${FACES[pair[0].face].name} tiles are free.`);
+  // Only suggest a pair that is on a known way to clear the board.
+  let pair = g.solution ? E.nextInSolution(g.tiles, g.solution) : null;
+  let checked = true;
+  if (!pair) {
+    const search = E.findSolution(g.tiles);
+    if (search.result === 'solved') {
+      // The pairs already removed plus the ones found make a new full solution.
+      g.solution = [...g.history, ...search.moves];
+      pair = search.moves[0];
+    } else if (search.result === 'dead') {
+      hinted = [];
+      say('The board cannot be cleared from here. Undo a few pairs, or shuffle.');
+      persist();
+      render();
+      return;
+    } else {
+      checked = false;
+      pair = E.hint(g.tiles)!.map(t => g.tiles.indexOf(t)) as [number, number];
+    }
+  }
+  hinted = [...pair];
+  const name = FACES[g.tiles[pair[0]].face].name;
+  say(checked ? `Take these two ${name} tiles. The board can still be cleared after.`
+    : `These two ${name} tiles are free, but it is too early to tell whether the board can still be cleared.`);
   persist();
   render();
 }
@@ -193,13 +217,15 @@ function showHint() {
 function shuffleTiles(): boolean {
   const g = game;
   if (!g || g.done) return false;
-  if (!E.reshuffle(g.tiles)) {
+  const order = E.reshuffle(g.tiles);
+  if (!order) {
     const text = 'The tiles left are stacked so that no shuffle can clear them. Undo a few pairs first.';
     $('stuck-text').textContent = text;
     say(text);
     return false;
   }
   g.shuffles++;
+  g.solution = [...g.history, ...order];
   selected = -1;
   hinted = [];
   say('Shuffled. This arrangement can be cleared.');
@@ -236,7 +262,10 @@ function closeOverlays() { for (const id of ['menu', 'paused', 'stuck', 'won']) 
 
 function fresh(id: string): Game {
   const d = E.deal(layoutOf(id));
-  return { layout: id, tiles: d.tiles, start: d.tiles.map(t => t.face), history: [], elapsed: 0, hints: 0, shuffles: 0, done: false };
+  return {
+    layout: id, tiles: d.tiles, start: d.tiles.map(t => t.face), solution: d.solution, startSolution: d.solution,
+    history: [], elapsed: 0, hints: 0, shuffles: 0, done: false,
+  };
 }
 
 function begin(id: string) {
@@ -307,6 +336,7 @@ $('restart-btn').addEventListener('click', () => {
   const g = game!;
   g.tiles.forEach((t, i) => { t.gone = false; t.face = g.start[i]; });
   g.history = [];
+  g.solution = g.startSolution;
   g.elapsed = 0;
   g.hints = 0;
   g.shuffles = 0;

@@ -74,8 +74,10 @@ describe('shuffle', () => {
     for (const [a, b] of d.solution.slice(0, 30)) d.tiles[a].gone = d.tiles[b].gone = true;
     const faces = () => E.remaining(d.tiles).map(t => t.face).sort((a, b) => a - b);
     const before = faces();
-    expect(E.reshuffle(d.tiles, rng)).toBe(true);
+    const order = E.reshuffle(d.tiles, rng)!;
+    expect(order).toBeTruthy();
     expect(faces()).toEqual(before);
+    playThrough(d.tiles.map(t => ({ ...t, gone: false })), [...d.solution.slice(0, 30), ...order]);
     // Search for a way to clear it, using the same take-apart order the shuffle relies on.
     const here = E.remaining(d.tiles).map(t => ({ ...t }));
     let moves = 0;
@@ -93,8 +95,69 @@ describe('shuffle', () => {
   }, 60000);
   it('says no when two tiles are stacked on each other', () => {
     const t = [tile(0, 0, 0, 3), tile(0, 0, 1, 3)];
-    expect(E.reshuffle(t)).toBe(false);
+    expect(E.reshuffle(t)).toBeNull();
     expect(t.map(x => x.face)).toEqual([3, 3]);
+  });
+});
+
+describe('solutions', () => {
+  const apply = (tiles: E.Tile[], [a, b]: [number, number]) => {
+    const free = E.freeTiles(tiles);
+    expect(free).toContain(tiles[a]);
+    expect(free).toContain(tiles[b]);
+    expect(tiles[a].face).toBe(tiles[b].face);
+    tiles[a].gone = tiles[b].gone = true;
+  };
+
+  it('following the known solution clears every layout', () => {
+    for (const layout of E.LAYOUTS) {
+      const d = E.deal(layout, E.mulberry32(21));
+      let next;
+      while ((next = E.nextInSolution(d.tiles, d.solution))) apply(d.tiles, next);
+      expect(E.remaining(d.tiles)).toHaveLength(0);
+    }
+  });
+  it('still applies after taking a later couple early, not after splitting couples', () => {
+    const d = E.deal(E.LAYOUTS[0], E.mulberry32(2));
+    const free = E.freeTiles(d.tiles);
+    const later = d.solution.slice(1).find(([a, b]) => free.includes(d.tiles[a]) && free.includes(d.tiles[b]))!;
+    apply(d.tiles, later);
+    expect(E.nextInSolution(d.tiles, d.solution)).toEqual(d.solution[0]);
+    d.tiles[d.solution[0][0]].gone = true;
+    expect(E.nextInSolution(d.tiles, d.solution)).toBeNull();
+  });
+  it('searches out a route after the player leaves the known one', () => {
+    let found = 0;
+    for (let seed = 1; seed <= 12; seed++) {
+      const rng = E.mulberry32(seed);
+      const d = E.deal(E.LAYOUTS[seed % 3], rng);
+      for (let n = 0; n < 8; n++) {
+        const options = E.pairs(d.tiles);
+        if (!options.length) break;
+        const [a, b] = options[Math.floor(rng() * options.length)];
+        a.gone = b.gone = true;
+      }
+      const s = E.findSolution(d.tiles);
+      if (s.result !== 'solved') continue;
+      found++;
+      const copy = d.tiles.map(t => ({ ...t }));
+      for (const m of s.moves) apply(copy, m);
+      expect(E.remaining(copy)).toHaveLength(0);
+    }
+    expect(found).toBeGreaterThanOrEqual(7);
+  }, 60000);
+  it('spots a dead end even though a move is still available', () => {
+    // A row A B A with a B stacked on the second A: taking the A pair is impossible, so nothing clears.
+    const t = [tile(0, 0, 0, 1), tile(10, 0, 0, 2), tile(10, 0, 1, 2), tile(14, 0, 0, 1)];
+    expect(E.pairs(t).length).toBeGreaterThan(0);
+    expect(E.findSolution(t).result).toBe('dead');
+  });
+  it('picks the right pair when the other one traps the board', () => {
+    // Three free 1s and one buried under one of them: only some choices can finish.
+    const t = [tile(0, 0, 1, 1), tile(0, 0, 0, 1), tile(6, 0, 0, 1), tile(12, 0, 0, 1)];
+    const s = E.findSolution(t);
+    expect(s.result).toBe('solved');
+    if (s.result === 'solved') expect(s.moves[0]).toContain(0);
   });
 });
 
